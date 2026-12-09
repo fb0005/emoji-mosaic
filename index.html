@@ -1,0 +1,1087 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>Emoji Mosaic</title>
+<style>
+	* { box-sizing: border-box; }
+	html, body {
+		margin: 0;
+		padding: 0;
+		font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+		line-height: 1.4;
+		color: #111;
+		background: #fff;
+		-webkit-text-size-adjust: 100%;
+	}
+	.wrap {
+		max-width: 960px;
+		margin: 0 auto;
+		padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom));
+	}
+	h1 {
+		margin: 0 0 0.4rem;
+		font-size: clamp(1.5rem, 5vw, 2rem);
+	}
+	.lede {
+		margin: 0 0 1rem;
+		color: #444;
+		font-size: 0.95rem;
+	}
+	.controls {
+		display: grid;
+		gap: 0.85rem;
+		margin: 1rem 0;
+	}
+	.controls label {
+		display: grid;
+		grid-template-columns: 7rem 1fr;
+		align-items: center;
+		gap: 0.75rem;
+		font-size: 0.95rem;
+	}
+	.controls input[type="range"] {
+		width: 100%;
+		min-height: 44px;
+		margin: 0;
+		accent-color: #111;
+	}
+	.controls select {
+		width: 100%;
+		min-height: 44px;
+		font-size: 1rem;
+		padding: 0.4rem 0.5rem;
+	}
+	.file {
+		display: block;
+		width: 100%;
+		padding: 0.85rem 1rem;
+		border: 1px dashed #999;
+		border-radius: 8px;
+		background: #fafafa;
+		font-size: 1rem;
+		cursor: pointer;
+	}
+	#status {
+		min-height: 1.4em;
+		margin: 0.5rem 0;
+		font-size: 0.9rem;
+		color: #555;
+		word-break: break-word;
+	}
+	#actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		margin: 0.5rem 0 1rem;
+	}
+	#actions a,
+	#actions button {
+		display: inline-block;
+		padding: 0.7rem 1rem;
+		min-height: 44px;
+		border: 0;
+		border-radius: 8px;
+		background: #111;
+		color: #fff;
+		text-decoration: none;
+		font-size: 1rem;
+		font-family: inherit;
+		cursor: pointer;
+	}
+	#actions button:disabled {
+		opacity: 0.5;
+		cursor: default;
+	}
+	/* The preview is a fixed box. The canvas/video is scaled to fit inside it. */
+	#preview {
+		height: min(70vh, 70dvh);
+		min-height: 220px;
+		width: 100%;
+		border: 1px solid #e5e5e5;
+		border-radius: 8px;
+		overflow: hidden;
+		background: #f6f6f6;
+	}
+	#preview canvas,
+	#preview video {
+		display: block;
+		width: 100%;
+		height: 100%;
+		object-fit: contain;
+		background: #0000;
+	}
+	canvas.transparent {
+		background-image:
+			linear-gradient(45deg, #ccc 25%, transparent 25%),
+			linear-gradient(-45deg, #ccc 25%, transparent 25%),
+			linear-gradient(45deg, transparent 75%, #ccc 75%),
+			linear-gradient(-45deg, transparent 75%, #ccc 75%);
+		background-size: 20px 20px;
+		background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+	}
+	@media (max-width: 520px) {
+		.controls label {
+			grid-template-columns: 1fr;
+			gap: 0.25rem;
+		}
+		#preview {
+			height: min(55vh, 55dvh);
+			min-height: 200px;
+		}
+	}
+</style>
+<body>
+<script src="emojiColors.js"></script>
+<script src="poisson-disc-sampler.js"></script>
+<div class="wrap">
+	<h1>Emoji Mosaic</h1>
+	<p class="lede">Upload an image or a video to turn into a mosaic. Videos are processed at 24 fps.</p>
+	<input class="file" type="file" accept="image/*,video/*">
+	<div class="controls">
+		<label>Density <input type="range" id="density" min="1" max="10" step="0.5" value="5"></label>
+		<label>Smoothing <input type="range" id="smoothing" min="0" max="2" step="0.1" value="1"></label>
+		<label>Background
+			<select id="background">
+				<option value="white" selected>White</option>
+				<option value="black">Black</option>
+				<option value="transparent">Transparent</option>
+			</select>
+		</label>
+	</div>
+	<p id="status"></p>
+	<p id="actions"></p>
+	<div id="preview"></div>
+</div>
+<script>
+// Emoji size (in pixels) at the lowest and highest density settings.
+var MAX_EMOJI_SIZE = 64,
+		MIN_EMOJI_SIZE = 10,
+		// Poisson-disc radius as a fraction of the emoji size, i.e. how much
+		// neighboring emoji overlap. Matches the original 8px radius / 30px emoji.
+		PACKING_RATIO = 0.2667,
+		// Blur radius as a fraction of the emoji size. At a smoothing of 1 the
+		// gaussian's useful extent (2 sigma) covers exactly one emoji.
+		BLUR_RATIO = 0.25,
+		MARGIN = 100,
+		// Longest side of the mosaic, in pixels, before the margin is added.
+		WORK_LONGEST_SIDE = 1200,
+		// Video frames per second — kept low so a short clip stays manageable.
+		VIDEO_FPS = 24,
+		// Soft cap: warn/stop past this many output frames (~50s at 24fps).
+		MAX_VIDEO_FRAMES = 1200;
+
+var emojiMap = {},
+		emojiInts = [],
+		emojiImageCache = {},
+		closestEmojiCache = {},
+		activeJob = null;
+
+loadEmojis();
+
+function loadEmojis() {
+	var color, i;
+	for (i = 0; i < emojiColors.length; i++) {
+		color = emojiColors[i];
+		if (color == 'false') {
+			continue;
+		}
+		emojiMap[color] = 'resized-emoji-images/' + pad(i + 1, 4) + '.png';
+		emojiInts.push([
+			parseInt(color.substr(1, 2), 16),
+			parseInt(color.substr(3, 2), 16),
+			parseInt(color.substr(5, 2), 16),
+			color
+		]);
+	}
+}
+
+function pad(num, size){ return ('000' + num).substr(-size); }
+
+function setStatus(text) {
+	document.getElementById('status').textContent = text;
+}
+
+function clearPreview() {
+	document.getElementById('preview').innerHTML = '';
+	document.getElementById('actions').innerHTML = '';
+}
+
+function workingLongestSide(forVideo) {
+	if (forVideo) {
+		return window.innerWidth < 600 ? 640 : 800;
+	}
+	return window.innerWidth < 600 ? 800 : WORK_LONGEST_SIDE;
+}
+
+/**
+ * For a given RGB color, find the closest match Emoji.
+ */
+var closestEmoji = function(color) {
+	var red = ( color[0] & 0xf8 ) | 4,
+			green = ( color[1] & 0xf8 ) | 4,
+			blue = ( color[2] & 0xf8 ) | 4,
+			key = (red << 16) | (green << 8) | blue;
+
+	if (closestEmojiCache[key] !== undefined) {
+		return closestEmojiCache[key];
+	}
+
+	var distance = Infinity,
+			c, d, dr, dg, db, p, i;
+	for (i = 0; i < emojiInts.length; i++) {
+		p = emojiInts[i];
+		dr = red - p[0];
+		dg = green - p[1];
+		db = blue - p[2];
+		d = dr * dr + dg * dg + db * db;
+		if (d < distance) {
+			distance = d;
+			c = p[3];
+		}
+	}
+
+	closestEmojiCache[key] = emojiMap[c];
+	return emojiMap[c];
+};
+
+/**
+ * Average the color around a point with gaussian weights.
+ */
+function averageColorAt(imageData, centerX, centerY, sigma) {
+	var pixels = imageData.data,
+			width = imageData.width,
+			height = imageData.height,
+			x0 = Math.round(centerX),
+			y0 = Math.round(centerY),
+			offset;
+
+	if (sigma < 0.5) {
+		x0 = Math.min(Math.max(x0, 0), width - 1);
+		y0 = Math.min(Math.max(y0, 0), height - 1);
+		offset = (y0 * width + x0) * 4;
+		if (!pixels[offset + 3]) {
+			return null;
+		}
+		return [pixels[offset], pixels[offset + 1], pixels[offset + 2]];
+	}
+
+	var radius = Math.round(sigma * 2),
+			step = Math.max(1, Math.ceil((2 * radius + 1) / 21)),
+			denominator = 2 * sigma * sigma,
+			red = 0, green = 0, blue = 0, totalWeight = 0,
+			weight, alpha, dx, dy, x, y;
+
+	for (dy = -radius; dy <= radius; dy += step) {
+		y = Math.min(Math.max(y0 + dy, 0), height - 1);
+		for (dx = -radius; dx <= radius; dx += step) {
+			x = Math.min(Math.max(x0 + dx, 0), width - 1);
+			offset = (y * width + x) * 4;
+			alpha = pixels[offset + 3] / 255;
+			if (!alpha) {
+				continue;
+			}
+			weight = Math.exp(-(dx * dx + dy * dy) / denominator) * alpha;
+			red += pixels[offset] * weight;
+			green += pixels[offset + 1] * weight;
+			blue += pixels[offset + 2] * weight;
+			totalWeight += weight;
+		}
+	}
+
+	if (!totalWeight) {
+		return null;
+	}
+
+	return [red / totalWeight, green / totalWeight, blue / totalWeight];
+}
+
+function preloadEmojiImages(filepaths, done) {
+	var seen = {},
+			pending = 0,
+			i, filepath, image;
+
+	function settle() {
+		if (--pending === 0) {
+			done();
+		}
+	}
+
+	function watch(img) {
+		pending++;
+		if (img.complete && img.naturalWidth) {
+			settle();
+			return;
+		}
+		var timer = setTimeout(function() {
+			img.onload = img.onerror = null;
+			settle();
+		}, 8000);
+		img.onload = img.onerror = function() {
+			clearTimeout(timer);
+			img.onload = img.onerror = null;
+			settle();
+		};
+	}
+
+	for (i = 0; i < filepaths.length; i++) {
+		filepath = filepaths[i];
+		if (!filepath || seen[filepath]) {
+			continue;
+		}
+		seen[filepath] = true;
+		image = emojiImageCache[filepath];
+		if (image) {
+			// Still wait if a previous call started the download.
+			if (!(image.complete && image.naturalWidth)) {
+				watch(image);
+			}
+			continue;
+		}
+		image = new Image();
+		emojiImageCache[filepath] = image;
+		watch(image);
+		image.src = filepath;
+	}
+
+	if (!pending) {
+		done();
+	}
+}
+
+function layoutForDensity(density, smoothing) {
+	var steps = Math.log(MAX_EMOJI_SIZE / MIN_EMOJI_SIZE) / Math.LN2,
+			emojiSize = MAX_EMOJI_SIZE * Math.pow(2, -steps * (density - 1) / 9);
+
+	return {
+		emojiSize: emojiSize,
+		radius: emojiSize * PACKING_RATIO,
+		sigma: emojiSize * BLUR_RATIO * smoothing
+	};
+}
+
+/**
+ * Build a stable Poisson layout. Positions and angles stay fixed across video
+ * frames so the mosaic doesn't flicker; only the emoji choice changes.
+ */
+function buildLayoutPoints(canvasWidth, canvasHeight, radius) {
+	var createSample = poissonDiscSampler(canvasWidth, canvasHeight, radius),
+			points = [],
+			sample;
+
+	while (true) {
+		sample = createSample();
+		if (!sample) break;
+		if (sample[0] < MARGIN || sample[1] < MARGIN) continue;
+		if (sample[0] > canvasWidth - MARGIN || sample[1] > canvasHeight - MARGIN) continue;
+		points.push({
+			x: sample[0],
+			y: sample[1],
+			angle: Math.random() * 2 * Math.PI
+		});
+	}
+	return points;
+}
+
+/**
+ * Pick an emoji for each layout point from the current frame's pixels.
+ */
+function placementsForImageData(points, imageData, sigma, background) {
+	var placements = [],
+			filepaths = [],
+			i, point, color, src;
+
+	for (i = 0; i < points.length; i++) {
+		point = points[i];
+		color = averageColorAt(imageData, point.x - MARGIN, point.y - MARGIN, sigma);
+		if (!color) {
+			if (background === 'transparent') {
+				continue;
+			}
+			color = background === 'black' ? [0, 0, 0] : [255, 255, 255];
+		}
+		src = closestEmoji(color);
+		placements.push({
+			x: point.x,
+			y: point.y,
+			angle: point.angle,
+			src: src
+		});
+		filepaths.push(src);
+	}
+
+	return { placements: placements, filepaths: filepaths };
+}
+
+function fillBackground(ctx, canvas, background) {
+	ctx.clearRect(0, 0, canvas.width, canvas.height);
+	if (background !== 'transparent') {
+		ctx.fillStyle = background === 'black' ? '#000000' : '#ffffff';
+		ctx.fillRect(0, 0, canvas.width, canvas.height);
+	}
+	canvas.className = background === 'transparent' ? 'transparent' : '';
+}
+
+function drawPlacementsSync(ctx, placements, emojiSize) {
+	var half = emojiSize / 2,
+			i, placement, image;
+
+	for (i = 0; i < placements.length; i++) {
+		placement = placements[i];
+		image = emojiImageCache[placement.src];
+		if (!image || !image.naturalWidth) continue;
+		ctx.save();
+		ctx.translate(placement.x, placement.y);
+		ctx.rotate(placement.angle);
+		ctx.drawImage(image, -half, -half, emojiSize, emojiSize);
+		ctx.restore();
+	}
+}
+
+/**
+ * Same as sync draw, but yields every chunk so the status line can update and
+ * the tab stays responsive during dense video frames.
+ */
+function drawPlacementsAsync(ctx, placements, emojiSize, onProgress) {
+	var half = emojiSize / 2,
+			chunkSize = 800,
+			index = 0;
+
+	return new Promise(function(resolve) {
+		function step() {
+			var end = Math.min(index + chunkSize, placements.length),
+					placement, image;
+
+			for (; index < end; index++) {
+				placement = placements[index];
+				image = emojiImageCache[placement.src];
+				if (!image || !image.naturalWidth) continue;
+				ctx.save();
+				ctx.translate(placement.x, placement.y);
+				ctx.rotate(placement.angle);
+				ctx.drawImage(image, -half, -half, emojiSize, emojiSize);
+				ctx.restore();
+			}
+
+			if (onProgress) {
+				onProgress(index, placements.length);
+			}
+
+			if (index < placements.length) {
+				requestAnimationFrame(step);
+				return;
+			}
+			resolve();
+		}
+		requestAnimationFrame(step);
+	});
+}
+
+function dataURItoBlob(dataURI) {
+	var parts = dataURI.split(',');
+	var mimeType = parts[0].split(':')[1].split(';')[0];
+	var binary = atob(parts[1]);
+	var array = new Uint8Array(binary.length);
+	for (var i = 0; i < binary.length; i++) {
+		array[i] = binary.charCodeAt(i);
+	}
+	return new Blob([array], {type: mimeType});
+}
+
+function pickRecorderMimeType() {
+	var candidates = [
+		'video/webm;codecs=vp9',
+		'video/webm;codecs=vp8',
+		'video/webm',
+		'video/mp4'
+	];
+	for (var i = 0; i < candidates.length; i++) {
+		if (window.MediaRecorder && MediaRecorder.isTypeSupported(candidates[i])) {
+			return candidates[i];
+		}
+	}
+	return '';
+}
+
+/**
+ * Seek that does not hang when browsers skip the `seeked` event on blob URLs.
+ */
+function seekVideo(video, time) {
+	return new Promise(function(resolve, reject) {
+		var target = Math.min(Math.max(time, 0), Math.max((video.duration || 0) - 0.001, 0)),
+				settled = false,
+				timer;
+
+		function finish() {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve();
+		}
+
+		function fail(err) {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(err || new Error('Could not seek in the video.'));
+		}
+
+		function cleanup() {
+			video.removeEventListener('seeked', onSeeked);
+			video.removeEventListener('loadeddata', onReady);
+			video.removeEventListener('error', onError);
+			clearTimeout(timer);
+		}
+
+		function onSeeked() {
+			// A decoded frame is what we need, not only the clock move.
+			if (video.readyState >= 2) {
+				finish();
+			} else {
+				video.addEventListener('loadeddata', onReady);
+			}
+		}
+
+		function onReady() {
+			finish();
+		}
+
+		function onError() {
+			fail(new Error('Could not seek in the video.'));
+		}
+
+		try {
+			video.pause();
+		} catch (e) {}
+
+		video.addEventListener('seeked', onSeeked);
+		video.addEventListener('error', onError);
+
+		// Hard fallback: on some engines (notably with blob: sources) `seeked`
+		// never fires. Proceed with whatever frame is currently decoded.
+		timer = setTimeout(function() {
+			finish();
+		}, 1200);
+
+		try {
+			if (Math.abs(video.currentTime - target) < 0.0005 && video.readyState >= 2) {
+				finish();
+				return;
+			}
+			video.currentTime = target;
+			// If the engine applied the seek synchronously and is no longer
+			// seeking, resolve on the next frame.
+			requestAnimationFrame(function() {
+				if (!settled && !video.seeking && video.readyState >= 2) {
+					finish();
+				}
+			});
+		} catch (err) {
+			fail(err);
+		}
+	});
+}
+
+function waitForVideoMetadata(video) {
+	return new Promise(function(resolve, reject) {
+		if (video.readyState >= 1 && isFinite(video.duration) && video.duration > 0) {
+			resolve();
+			return;
+		}
+		function onLoaded() {
+			cleanup();
+			resolve();
+		}
+		function onError() {
+			cleanup();
+			reject(new Error('Could not read this video.'));
+		}
+		function cleanup() {
+			video.removeEventListener('loadedmetadata', onLoaded);
+			video.removeEventListener('error', onError);
+		}
+		video.addEventListener('loadedmetadata', onLoaded);
+		video.addEventListener('error', onError);
+	});
+}
+
+/**
+ * Force the browser to decode at least one frame before we start seeking.
+ * Without this, the first drawImage can be empty and later seeks stall.
+ */
+function warmUpVideo(video) {
+	return new Promise(function(resolve) {
+		var done = false,
+				timer;
+
+		function finish() {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			video.removeEventListener('loadeddata', finish);
+			video.removeEventListener('canplay', finish);
+			try { video.pause(); } catch (e) {}
+			resolve();
+		}
+
+		video.addEventListener('loadeddata', finish);
+		video.addEventListener('canplay', finish);
+		timer = setTimeout(finish, 2000);
+
+		var playPromise = video.play();
+		if (playPromise && playPromise.then) {
+			playPromise.then(function() {
+				video.pause();
+				if (video.readyState >= 2) {
+					finish();
+				}
+			}).catch(function() {
+				if (video.readyState >= 2) {
+					finish();
+				}
+			});
+		} else if (video.readyState >= 2) {
+			finish();
+		}
+	});
+}
+
+function yieldToBrowser() {
+	return new Promise(function(resolve) {
+		requestAnimationFrame(function() {
+			setTimeout(resolve, 0);
+		});
+	});
+}
+
+function addDownloadLink(label, blob, filename) {
+	var actions = document.getElementById('actions'),
+			link = document.createElement('a');
+	link.className = 'save';
+	link.textContent = label;
+	link.download = filename;
+	link.href = URL.createObjectURL(blob);
+	actions.appendChild(link);
+	return link;
+}
+
+/**
+ * Still-image mosaic.
+ */
+function EmojiMosaic(source) {
+	this.renderToken = 0;
+	this.density = 5;
+	this.smoothing = 1;
+	this.background = 'white';
+	this.source = source;
+	this.kind = 'image';
+	this.cancelled = false;
+
+	if (typeof source === 'string') {
+		this.img = new Image();
+		this.img.addEventListener('load', this.imageLoaded.bind(this));
+		this.img.src = source;
+	} else {
+		this.img = source;
+		this.imageLoaded();
+	}
+}
+
+EmojiMosaic.prototype.cancel = function() {
+	this.cancelled = true;
+	this.renderToken++;
+};
+
+EmojiMosaic.prototype.imageLoaded = function() {
+	if (this.cancelled) return;
+
+	var longest = workingLongestSide(false),
+			ratio = longest / Math.max(this.img.naturalWidth, this.img.naturalHeight),
+			width = Math.round(this.img.naturalWidth * ratio),
+			height = Math.round(this.img.naturalHeight * ratio);
+
+	this.extractionCanvas = document.createElement('canvas');
+	this.extractionCanvas.width = width;
+	this.extractionCanvas.height = height;
+	this.extractionCanvasContext = this.extractionCanvas.getContext('2d', { willReadFrequently: true });
+	this.extractionCanvasContext.drawImage(this.img, 0, 0, width, height);
+	this.imageData = this.extractionCanvasContext.getImageData(0, 0, width, height);
+
+	this.targetCanvas = document.createElement('canvas');
+	this.targetCanvas.width = width + MARGIN * 2;
+	this.targetCanvas.height = height + MARGIN * 2;
+	this.targetCanvasContext = this.targetCanvas.getContext('2d');
+	document.getElementById('preview').appendChild(this.targetCanvas);
+
+	this.render();
+};
+
+EmojiMosaic.prototype.render = function() {
+	var layout = layoutForDensity(this.density, this.smoothing),
+			points = buildLayoutPoints(this.targetCanvas.width, this.targetCanvas.height, layout.radius),
+			result = placementsForImageData(points, this.imageData, layout.sigma, this.background),
+			token = ++this.renderToken,
+			self = this;
+
+	setStatus('Placing emoji…');
+	fillBackground(this.targetCanvasContext, this.targetCanvas, this.background);
+
+	setStatus('Loading ' + result.placements.length + ' emoji…');
+	preloadEmojiImages(result.filepaths, function() {
+		if (token !== self.renderToken || self.cancelled) return;
+		self.draw(result.placements, layout, token);
+	});
+};
+
+EmojiMosaic.prototype.draw = function(placements, layout, token) {
+	var context = this.targetCanvasContext,
+			half = layout.emojiSize / 2,
+			chunkSize = 2000,
+			index = 0,
+			self = this;
+
+	function drawChunk() {
+		if (token !== self.renderToken || self.cancelled) return;
+
+		var end = Math.min(index + chunkSize, placements.length),
+				placement, image;
+
+		for (; index < end; index++) {
+			placement = placements[index];
+			image = emojiImageCache[placement.src];
+			if (!image || !image.naturalWidth) continue;
+			context.save();
+			context.translate(placement.x, placement.y);
+			context.rotate(placement.angle);
+			context.drawImage(image, -half, -half, layout.emojiSize, layout.emojiSize);
+			context.restore();
+		}
+
+		if (index < placements.length) {
+			setStatus('Drawing ' + index + ' / ' + placements.length + ' emoji…');
+			requestAnimationFrame(drawChunk);
+			return;
+		}
+
+		setStatus(
+			placements.length + ' emoji at ' + Math.round(layout.emojiSize) +
+			'px, blurred over ' + Math.round(layout.sigma * 2) + 'px.'
+		);
+		document.getElementById('actions').innerHTML = '';
+		addDownloadLink(
+			'Save as image',
+			dataURItoBlob(self.targetCanvas.toDataURL('image/png')),
+			'emoji-mosaic.png'
+		);
+	}
+
+	requestAnimationFrame(drawChunk);
+};
+
+EmojiMosaic.prototype.setOptions = function(options) {
+	this.density = options.density;
+	this.smoothing = options.smoothing;
+	this.background = options.background;
+	if (this.imageData) {
+		this.render();
+	}
+};
+
+/**
+ * Video mosaic. Layout points are computed once; every frame only recolors
+ * those points. Output is recorded at VIDEO_FPS into a WebM/MP4 blob.
+ */
+function EmojiMosaicVideo(file, options) {
+	this.file = file;
+	this.options = options;
+	this.cancelled = false;
+	this.runId = 0;
+	this.kind = 'video';
+	this.objectUrl = URL.createObjectURL(file);
+	this.video = document.createElement('video');
+	this.video.muted = true;
+	this.video.playsInline = true;
+	this.video.preload = 'auto';
+	this.video.src = this.objectUrl;
+
+	this.start();
+}
+
+EmojiMosaicVideo.prototype.cancel = function() {
+	this.cancelled = true;
+	this.runId++;
+	if (this.recorder && this.recorder.state !== 'inactive') {
+		try { this.recorder.stop(); } catch (e) {}
+	}
+};
+
+EmojiMosaicVideo.prototype.dispose = function() {
+	this.cancel();
+	if (this.objectUrl) {
+		URL.revokeObjectURL(this.objectUrl);
+		this.objectUrl = null;
+	}
+};
+
+EmojiMosaicVideo.prototype.setOptions = function(options) {
+	this.options = options;
+	this.start();
+};
+
+EmojiMosaicVideo.prototype.start = function() {
+	var self = this,
+			runId;
+
+	if (this.recorder && this.recorder.state !== 'inactive') {
+		try { this.recorder.stop(); } catch (e) {}
+	}
+	this.cancelled = false;
+	runId = ++this.runId;
+	clearPreview();
+	setStatus('Reading video…');
+
+	waitForVideoMetadata(this.video).then(function() {
+		if (runId !== self.runId) return;
+		return self.process(runId);
+	}).catch(function(err) {
+		if (runId === self.runId) {
+			setStatus(err.message || 'Could not process this video.');
+		}
+	});
+};
+
+EmojiMosaicVideo.prototype.process = function(runId) {
+	var self = this,
+			video = this.video,
+			duration = video.duration,
+			frameCount = Math.max(1, Math.floor(duration * VIDEO_FPS)),
+			background = this.options.background,
+			layout = layoutForDensity(this.options.density, this.options.smoothing),
+			longest = workingLongestSide(true),
+			ratio = longest / Math.max(video.videoWidth, video.videoHeight),
+			width = Math.round(video.videoWidth * ratio),
+			height = Math.round(video.videoHeight * ratio),
+			mimeType = pickRecorderMimeType(),
+			chunks = [],
+			points, stream, track, recorder, extension;
+
+	function stale() {
+		return runId !== self.runId;
+	}
+
+	if (!isFinite(duration) || duration <= 0) {
+		setStatus('This video has no readable duration.');
+		return Promise.resolve();
+	}
+
+	if (frameCount > MAX_VIDEO_FRAMES) {
+		frameCount = MAX_VIDEO_FRAMES;
+		setStatus(
+			'Video is long — processing the first ' +
+			(MAX_VIDEO_FRAMES / VIDEO_FPS).toFixed(0) +
+			's at ' + VIDEO_FPS + ' fps.'
+		);
+	}
+
+	if (!mimeType) {
+		setStatus('This browser cannot record video from a canvas (MediaRecorder missing).');
+		return Promise.resolve();
+	}
+
+	// Transparent backgrounds don't survive most recorded codecs.
+	if (background === 'transparent') {
+		background = 'white';
+		setStatus('Transparent backgrounds are flattened to white for video export.');
+	}
+
+	this.extractionCanvas = document.createElement('canvas');
+	this.extractionCanvas.width = width;
+	this.extractionCanvas.height = height;
+	this.extractionCtx = this.extractionCanvas.getContext('2d', { willReadFrequently: true });
+
+	this.targetCanvas = document.createElement('canvas');
+	this.targetCanvas.width = width + MARGIN * 2;
+	this.targetCanvas.height = height + MARGIN * 2;
+	this.targetCtx = this.targetCanvas.getContext('2d');
+	document.getElementById('preview').appendChild(this.targetCanvas);
+
+	points = buildLayoutPoints(this.targetCanvas.width, this.targetCanvas.height, layout.radius);
+	// captureStream(0) + requestFrame when available; otherwise fall back to a
+	// timed stream and dwell on each drawn frame long enough for a sample.
+	stream = this.targetCanvas.captureStream(trackRequestFrameSupported() ? 0 : VIDEO_FPS);
+	track = stream.getVideoTracks()[0];
+	recorder = new MediaRecorder(stream, {
+		mimeType: mimeType,
+		videoBitsPerSecond: 4 * 1000 * 1000
+	});
+	this.recorder = recorder;
+	extension = mimeType.indexOf('mp4') !== -1 ? 'mp4' : 'webm';
+
+	recorder.ondataavailable = function(event) {
+		if (event.data && event.data.size) {
+			chunks.push(event.data);
+		}
+	};
+
+	var finished = new Promise(function(resolve) {
+		recorder.onstop = function() {
+			resolve(new Blob(chunks, { type: mimeType }));
+		};
+	});
+
+	recorder.start(1000);
+
+	return (async function() {
+		var frameIndex, time, imageData, result, blob, resultVideo, actions, label;
+
+		setStatus('Preparing video decoder…');
+		await warmUpVideo(video);
+		if (stale()) return;
+
+		for (frameIndex = 0; frameIndex < frameCount; frameIndex++) {
+			if (stale()) {
+				if (recorder.state !== 'inactive') recorder.stop();
+				return;
+			}
+
+			time = Math.min(duration - 0.0001, frameIndex / VIDEO_FPS);
+			label = 'Frame ' + (frameIndex + 1) + ' / ' + frameCount;
+			setStatus(label + ' — seeking…');
+			await seekVideo(video, time);
+			if (stale()) return;
+
+			self.extractionCtx.drawImage(video, 0, 0, width, height);
+			imageData = self.extractionCtx.getImageData(0, 0, width, height);
+			result = placementsForImageData(points, imageData, layout.sigma, background);
+
+			setStatus(label + ' — loading emoji…');
+			await new Promise(function(resolve) {
+				preloadEmojiImages(result.filepaths, resolve);
+			});
+			if (stale()) return;
+
+			fillBackground(self.targetCtx, self.targetCanvas, background);
+			setStatus(label + ' — drawing…');
+			await drawPlacementsAsync(
+				self.targetCtx,
+				result.placements,
+				layout.emojiSize,
+				function(done, total) {
+					if (!stale()) {
+						setStatus(label + ' — drawing ' + done + ' / ' + total);
+					}
+				}
+			);
+			if (stale()) return;
+
+			if (track.requestFrame) {
+				track.requestFrame();
+			} else {
+				// Give the timed capture stream a beat to sample this frame.
+				await sleep(Math.ceil(1000 / VIDEO_FPS));
+			}
+			await yieldToBrowser();
+		}
+
+		if (stale()) return;
+
+		setStatus('Encoding video…');
+		if (recorder.state !== 'inactive') {
+			recorder.stop();
+		}
+		blob = await finished;
+		if (stale()) return;
+
+		clearPreview();
+		resultVideo = document.createElement('video');
+		resultVideo.controls = true;
+		resultVideo.playsInline = true;
+		resultVideo.loop = true;
+		resultVideo.src = URL.createObjectURL(blob);
+		document.getElementById('preview').appendChild(resultVideo);
+		resultVideo.play().catch(function() {});
+
+		actions = document.getElementById('actions');
+		actions.innerHTML = '';
+		addDownloadLink('Save as video', blob, 'emoji-mosaic.' + extension);
+		setStatus(
+			frameCount + ' frames at ' + VIDEO_FPS + ' fps · ' +
+			Math.round(layout.emojiSize) + 'px emoji · ' +
+			(blob.size / (1024 * 1024)).toFixed(1) + ' MB'
+		);
+	})();
+};
+
+function trackRequestFrameSupported() {
+	try {
+		var c = document.createElement('canvas');
+		c.width = 1;
+		c.height = 1;
+		var t = c.captureStream(0).getVideoTracks()[0];
+		return typeof t.requestFrame === 'function';
+	} catch (e) {
+		return false;
+	}
+}
+
+function sleep(ms) {
+	return new Promise(function(resolve) {
+		setTimeout(resolve, ms);
+	});
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+	var inputEl = document.querySelector('input[type=file]'),
+			densityEl = document.getElementById('density'),
+			smoothingEl = document.getElementById('smoothing'),
+			backgroundEl = document.getElementById('background');
+
+	function currentOptions() {
+		return {
+			density: parseFloat(densityEl.value),
+			smoothing: parseFloat(smoothingEl.value),
+			background: backgroundEl.value
+		};
+	}
+
+	function cancelActive() {
+		if (!activeJob) return;
+		if (activeJob.dispose) {
+			activeJob.dispose();
+		} else if (activeJob.cancel) {
+			activeJob.cancel();
+		}
+		activeJob = null;
+	}
+
+	inputEl.addEventListener('change', function() {
+		var file = inputEl.files[0];
+		if (!file) return;
+
+		cancelActive();
+		clearPreview();
+
+		if (file.type.indexOf('video/') === 0) {
+			activeJob = new EmojiMosaicVideo(file, currentOptions());
+			return;
+		}
+
+		var reader = new FileReader();
+		reader.onloadend = function() {
+			activeJob = new EmojiMosaic(reader.result);
+			activeJob.setOptions(currentOptions());
+		};
+		reader.readAsDataURL(file);
+	});
+
+	[densityEl, smoothingEl, backgroundEl].forEach(function(el) {
+		el.addEventListener('change', function() {
+			if (!activeJob) return;
+			activeJob.setOptions(currentOptions());
+		});
+	});
+});
+</script>
+</body>
+</html>
